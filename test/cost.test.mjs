@@ -140,6 +140,33 @@ test('a retry closes the replacement slot, so both attempts contribute', () => {
   assert.deepEqual(state.view.tokens, { uncached: 1e6, cacheRead: 0, output: 1e6, cacheWrite: 0 });
 });
 
+test('a fork-inherited prefix is not charged again; only its own suffix counts', () => {
+  const inheritedHeader = { ...header('deepseek-account', 'deepseek-flash'), seq: 0 };
+  const inheritedReply = { ...message(1, 1, PEAK, usage(1e6, 0, 1e6), flashSource), seq: 1 };
+  const ownReply = { ...message(2, 1, OFF_PEAK, usage(1e6, 0, 0), flashSource), seq: 2 };
+
+  // A fork copies seq 0 and 1 from its parent. They remain in its log, but
+  // the parent already paid for them.
+  let state = initCostState(2);
+  assert.equal(state.inheritedEventCount, 2);
+  state = foldCostEvent(state, inheritedHeader);
+  state = foldCostEvent(state, inheritedReply);
+  assert.equal(state.view.steps, 0);
+  assert.equal(state.view.totalCost, 0);
+  assert.equal(state.route, null);
+
+  state = foldCostEvent(state, ownReply);
+  assert.equal(state.view.steps, 1);
+  assert.equal(state.view.offSteps, 1);
+  assert.equal(state.view.totalCost, 1);
+  assert.deepEqual(state.view.tokens, { uncached: 1e6, cacheRead: 0, output: 0, cacheWrite: 0 });
+
+  // The seeded parent history is already gone from this Session's own total,
+  // so a root + descendants sum never charges the copied replies twice.
+  assert.equal(costProjectionDefinition.stateVersion, 2);
+  assert.equal(costProjectionDefinition.init({ formatVersion: 4 }, 2).inheritedEventCount, 2);
+});
+
 test('a stream-only settlement uses its raw usage chunk and recorded timestamp', () => {
   const event = {
     type: 'assistant/message',
@@ -195,4 +222,10 @@ test('contribution math matches the rate card and only uses finite nonnegative c
   assert.equal(off.total, 5.02);
   const later = contributionOf(normalized, 'deepseek-flash', LATER_PEAK);
   assert.equal(later.peak, true);
+});
+
+test('state schema rejects an invalid inherited prefix boundary', () => {
+  assert.throws(() => costProjectionDefinition.stateSchema.parse({ ...initCostState(), inheritedEventCount: -1 }));
+  assert.throws(() => costProjectionDefinition.stateSchema.parse({ route: null, last: null, view: initCostState().view }));
+  assert.equal(costProjectionDefinition.stateSchema.parse(initCostState(3)).inheritedEventCount, 3);
 });

@@ -23,7 +23,7 @@ const { __internals: client } = exports;
 test('client registers under its own current-slot identity and locale namespace', () => {
   assert.equal(definition.id, 'dsh-usage-dock');
   assert.equal(client.COST_KEY, 'usageCostDock');
-  assert.deepEqual(Array.from(exports.inject), ['slots', 'locale']);
+  assert.deepEqual(Array.from(exports.inject), ['slots', 'locale', 'sessions']);
   assert.equal(client.NS, 'dsh-usage-dock');
   assert.deepEqual(Object.keys(client.zh).sort(), Object.keys(client.en).sort());
   const placeholders = (text) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
@@ -108,4 +108,150 @@ test('performance usage mode follows the live form value with detailed fallback'
   assert.equal(client.usageMode(form), 'detailed');
   assert.equal(client.usageMode(null), 'detailed');
   assert.equal(client.usageMode({ getSnapshot() { throw new Error('not ready'); } }), 'detailed');
+});
+
+/** One complete usageCostDock wire view for tree-aggregation tests. */
+function costView(total, peak, tokens = { uncached: 10, cacheRead: 0, output: 0, cacheWrite: 0 }) {
+  return {
+    supported: true,
+    steps: 1,
+    peakSteps: peak ? 1 : 0,
+    offSteps: peak ? 0 : 1,
+    totalCost: total,
+    peakCost: peak ? total : 0,
+    offCost: peak ? 0 : total,
+    buckets: { uncached: total, cacheRead: 0, output: 0 },
+    tokens,
+  };
+}
+
+test('aggregateCostTree sums the root and all priced descendants exactly once', () => {
+  const root = costView(1, true, { uncached: 100, cacheRead: 0, output: 10, cacheWrite: 0 });
+  const a = costView(1.5, false, { uncached: 200, cacheRead: 50, output: 20, cacheWrite: 0 });
+  const b = costView(2.25, true, { uncached: 300, cacheRead: 0, output: 30, cacheWrite: 0 });
+  const c = costView(0.75, false, { uncached: 400, cacheRead: 0, output: 40, cacheWrite: 0 });
+  const projections = {
+    a: {
+      state: 'ready',
+      values: {
+        usageCostDock: a,
+        subagentCatalog: [
+          { id: 'c', mode: 'continuable' },
+          { id: 'root', mode: 'continuable' }, // a cycle must not add the root again
+        ],
+      },
+    },
+    b: { state: 'ready', values: { usageCostDock: b, subagentCatalog: [] } },
+    c: { state: 'ready', values: { usageCostDock: c, subagentCatalog: [] } },
+  };
+  const tree = client.aggregateCostTree(
+    'root',
+    root,
+    [
+      { id: 'a', mode: 'continuable' },
+      { id: 'a', mode: 'continuable' }, // duplicate catalog rows count once
+      { id: 'b', mode: 'one-shot' },
+    ],
+    projections,
+  );
+
+  assert.equal(tree.complete, true);
+  assert.equal(tree.subagentCount, 3);
+  assert.equal(tree.subagentCost, 4.5);
+  assert.deepEqual(Array.from(tree.pending), []);
+  assert.deepEqual(Array.from(tree.failed), []);
+  assert.deepEqual(Array.from(tree.unsupported), []);
+  assert.equal(tree.view.totalCost, 5.5);
+  assert.equal(tree.view.peakCost, 3.25);
+  assert.equal(tree.view.offCost, 2.25);
+  assert.equal(tree.view.steps, 4);
+  assert.equal(tree.view.peakSteps, 2);
+  assert.equal(tree.view.offSteps, 2);
+  assert.equal(tree.view.buckets.uncached, 5.5);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(tree.view.tokens)),
+    { uncached: 1000, cacheRead: 50, output: 100, cacheWrite: 0 },
+  );
+});
+
+test('aggregateCostTree keeps a partial tree incomplete until every descendant is readable', () => {
+  const root = costView(1, false);
+  const pending = client.aggregateCostTree(
+    'root',
+    root,
+    [{ id: 'new-child', mode: 'continuable' }],
+    {},
+  );
+  assert.equal(pending.complete, false);
+  assert.deepEqual(Array.from(pending.pending), ['new-child']);
+  assert.equal(pending.view.totalCost, 1);
+
+  const failed = client.aggregateCostTree(
+    'root',
+    root,
+    [{ id: 'gone', mode: 'continuable' }],
+    { gone: { state: 'ready', values: {} } },
+  );
+  assert.equal(failed.complete, false);
+  assert.deepEqual(Array.from(failed.failed), ['gone']);
+
+  const unsupported = client.aggregateCostTree(
+    'root',
+    root,
+    [{ id: 'other-provider', mode: 'continuable' }],
+    {
+      'other-provider': {
+        state: 'ready',
+        values: { usageCostDock: { ...costView(2, false), supported: false } },
+      },
+    },
+  );
+  assert.equal(unsupported.complete, false);
+  assert.deepEqual(Array.from(unsupported.unsupported), ['other-provider']);
+
+  const external = client.aggregateCostTree(
+    'root',
+    root,
+    [{ id: 'external-child', mode: 'external' }],
+    {},
+  );
+  assert.equal(external.complete, false);
+  assert.deepEqual(Array.from(external.external), ['external-child']);
+
+  const noRoot = client.aggregateCostTree('root', undefined, [{ id: 'a', mode: 'continuable' }], {});
+  assert.equal(noRoot.complete, false);
+  assert.equal(noRoot.view, null);
+});
+
+test('the included-subagent note uses the same Chinese and English placeholders', () => {
+  assert.equal(client.zh.infoSubagents, '其中 {count} 个子 agent 合计 {amount}。');
+  assert.equal(client.en.infoSubagents, '{count} subagent(s) included: {amount}.');
+  assert.match(client.zh.infoRule, /子 agent/);
+  assert.match(client.en.infoRule, /subagents/);
+  assert.match(client.zh.ariaScope, /含 \{count\} 个子 agent/);
+  assert.match(client.en.ariaScope, /including \{count\} subagent\(s\)/);
+  assert.match(client.zh.statusExternal, /外部 provider/);
+});
+
+test('an incomplete subtree reports a visible loading or unavailable state', () => {
+  const tree = (changes) => ({
+    pending: [], failed: [], unsupported: [], external: [], ...changes,
+  });
+  assert.equal(client.treeStatusOf(tree({}), translateZh), null);
+  assert.equal(client.treeStatusOf(tree({ pending: ['a'] }), translateZh).text, client.zh.pillLoading);
+  assert.equal(
+    client.treeStatusOf(tree({ pending: ['a'], failed: ['b'] }), translateZh).text,
+    client.zh.pillLoading,
+  );
+  assert.equal(
+    client.treeStatusOf(tree({ unsupported: ['a'] }), translateZh).title,
+    client.zh.statusUnsupported,
+  );
+  assert.equal(client.treeStatusOf(tree({ external: ['a'] }), translateZh).title, client.zh.statusExternal);
+  assert.equal(
+    client.treeStatusOf(tree({ failed: ['a', 'b'] }), translateZh).title,
+    '有 2 个子 agent 的费用暂时无法读取。',
+  );
+  assert.equal(client.treeStatusOf(tree({ pending: ['a'] }), translateZh).text, '费用计算中…');
+  assert.equal(client.treeStatusOf(tree({ failed: ['a'] }), translateZh).text, '费用暂不可用');
 });
